@@ -1,0 +1,15 @@
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # Compose reads an optional ./.env for these. If it is missing, they fall back to empty/default.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-4-5-20250929}
+    volumes:
+      - tickets:/data
+    restart: unless-stopped
+
+volumes:
+  tickets:

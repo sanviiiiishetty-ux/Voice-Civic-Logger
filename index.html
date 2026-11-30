@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Civic Issue Logger</title>
+<style>
+:root{--bg:#e9eef3;--card:#fff;--ink:#0f1b2d;--mut:#5b6b7f;--amber:#f2b01e;--ok:#0f766e;--bd:#d3dce6}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 "Trebuchet MS","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+main{max-width:1020px;margin:auto;padding:20px;display:grid;gap:18px;grid-template-columns:1fr 1.1fr}
+@media(max-width:780px){main{grid-template-columns:1fr}}
+header{grid-column:1/-1}
+h1{margin:0;font:700 1.7rem Georgia,serif}
+h2{font-size:1rem;margin:16px 0 6px}
+.mut{color:var(--mut)}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px}
+.chip{display:inline-block;font-size:.8rem;padding:1px 10px;border-radius:99px;border:1px solid var(--bd);margin:0 6px 6px 0;background:#fff;color:var(--mut)}
+.chip.ok{color:var(--ok);border-color:var(--ok)}.chip.warn{color:#9a5b00;border-color:var(--amber)}
+#mic{width:92px;height:92px;border-radius:50%;border:4px solid var(--ink);background:var(--amber);font-size:2rem;cursor:pointer;display:block;margin:4px auto}
+#mic:focus-visible,input:focus-visible,button:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+#mic.on{background:#ff7a1a;animation:pulse 1.2s infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 16px #f2b01e55}}
+@media(prefers-reduced-motion:reduce){#mic.on{animation:none}}
+#hint{text-align:center;margin:4px 0 10px}
+#log{max-height:230px;overflow:auto;display:grid;gap:6px}
+.m{padding:6px 10px;border-radius:8px;max-width:92%}
+.m.bot{background:#eef3f8}.m.me{background:var(--ink);color:#fff;justify-self:end}.m.sys{color:#9a3b00;font-size:.9rem}
+#interim{min-height:1.5em;font-style:italic}
+#typed{display:flex;gap:6px;margin-top:8px}#typed input{flex:1;padding:8px;border:1px solid var(--bd);border-radius:6px;font:inherit}
+#typed button{padding:8px 14px;border:0;border-radius:6px;background:var(--ink);color:#fff;font:inherit;cursor:pointer}
+#draft{display:grid;grid-template-columns:auto 1fr;gap:2px 14px}#draft b{color:var(--mut);font-weight:600}
+.t{border-left:5px solid var(--amber);background:#f7f9fb;padding:8px 12px;margin-bottom:8px;border-radius:0 8px 8px 0}
+.t.High{border-left-color:#c92a2a}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Voice Civic Issue Logger</h1>
+  <p class="mut">Report a broken streetlight, pothole, water leak, drain or garbage pile by speaking. Tap the mic and talk.</p>
+  <div id="chips"></div>
+</header>
+<section class="card">
+  <button id="mic" aria-label="Start or stop voice reporting">🎤</button>
+  <p id="hint" class="mut">Tap the mic and describe the problem</p>
+  <div id="log" aria-live="polite"></div>
+  <div id="interim" class="mut"></div>
+  <form id="typed" hidden>
+    <input id="typedText" placeholder="Speech not available here. Type your report" autocomplete="off">
+    <button>Send</button>
+  </form>
+  <h2>Ticket draft</h2>
+  <div id="draft"></div>
+</section>
+<section class="card">
+  <h2 style="margin-top:0">Live tickets</h2>
+  <div id="tickets"></div>
+</section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition, synth = window.speechSynthesis;
+let draft = {}, stage = 'idle', active = false, rec = null, misses = 0;
+const chip = (t, c) => `<span class="chip ${c || ''}">${t}</span>`;
+const log = (who, t) => { const d = document.createElement('div'); d.className = 'm ' + who; d.textContent = t; $('#log').append(d); $('#log').scrollTop = 1e9; };
+const post = (u, b) => fetch(u, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)});
+
+function setUI(listening) {
+  $('#mic').classList.toggle('on', !!listening);
+  $('#mic').textContent = active ? '■' : '🎤';
+  $('#hint').textContent = listening ? 'Listening...' : active ? 'Speaking...' : 'Tap the mic and describe the problem';
+}
+function say(t, then) {
+  log('bot', t);
+  let fin = false; const done = () => { if (!fin) { fin = true; then && setTimeout(then, 250); } };
+  if (!synth) return done();
+  synth.cancel();
+  const u = new SpeechSynthesisUtterance(t); u.lang = 'en-IN'; u.onend = u.onerror = done;
+  synth.speak(u);
+  setTimeout(done, 3000 + t.length * 90); // safety net: some browsers never fire onend
+}
+function showText() { $('#typed').hidden = false; }
+function listen() {
+  if (!active || !SR) return;
+  rec = new SR(); rec.lang = 'en-IN'; rec.interimResults = true;
+  let final = '';
+  rec.onresult = e => {
+    const rs = Array.from(e.results);
+    $('#interim').textContent = rs.map(r => r[0].transcript).join(' ');
+    final = rs.filter(r => r.isFinal).map(r => r[0].transcript).join(' ');
+  };
+  rec.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { active = false; setUI(); log('sys', 'Microphone is blocked. Allow mic access for this site, then tap the mic again.'); showText(); }
+    else if (e.error === 'network') { active = false; setUI(); log('sys', 'Speech service is unreachable (needs internet in this browser). Use the text box instead.'); showText(); }
+  };
+  rec.onend = () => {
+    if (!active) return;
+    if (final.trim()) { misses = 0; handle(final.trim()); }
+    else if (++misses < 3) listen();
+    else { active = false; setUI(); say("I couldn't hear anything. Tap the mic to try again."); }
+  };
+  setUI(true);
+  try { rec.start(); } catch (e) {}
+}
+async function handle(text) {
+  log('me', text); $('#interim').textContent = ''; setUI();
+  let r;
+  try { r = await (await post('/api/interpret', {text, draft, stage})).json(); }
+  catch (e) { return say("I can't reach the server. Please say that again.", listen); }
+  if (r.intent === 'cancel') {
+    draft = {}; stage = 'idle'; active = false; renderDraft(); setUI();
+    return say("Okay, cancelled. Nothing was submitted. Tap the mic when you want to report another issue.");
+  }
+  if (r.intent === 'confirm') return submit();
+  if (r.intent === 'unclear') {
+    return say(r.vague ? "That location is too vague. Please name a landmark, road or area."
+      : "Sorry, I didn't catch a change. Say confirm to submit, cancel to discard, or for example, change location to Domlur flyover.", listen);
+  }
+  draft = r.draft; renderDraft();
+  if (!draft.category) { stage = 'need_category'; return say("Which type of problem is it? Streetlight, pothole, water leak, drainage, or garbage?", listen); }
+  if (!draft.location) {
+    stage = 'need_location';
+    return say(r.vague ? "That's too vague for the crew to find. Please give a nearby landmark, road, or area name." : "Where exactly is this? Please say an area or a landmark.", listen);
+  }
+  stage = 'confirm';
+  say(`I heard a ${draft.category} issue near ${draft.location}${draft.duration ? ', ' + draft.duration : ''}. Urgency ${draft.urgency}. Say confirm to submit, or tell me what to change.`, listen);
+}
+async function submit() {
+  try {
+    const res = await post('/api/tickets', {draft});
+    if (!res.ok) throw 0;
+    const t = await res.json(), id = t.id;
+    draft = {}; stage = 'idle'; active = false; renderDraft(); setUI(); loadTickets();
+    const spoken = id.slice(0, 3).split('').join(' ') + ', ' + id.slice(4).split('').join(' ');
+    say(`Done. Your complaint is submitted. Your ticket I D is ${spoken}. Thank you.`);
+  } catch (e) { say("Sorry, I couldn't save the ticket. Say confirm to try again.", listen); }
+}
+function toggle() {
+  if (active) { active = false; rec && rec.abort(); synth && synth.cancel(); setUI(); return; }
+  active = true; draft = {}; stage = 'idle'; misses = 0; renderDraft(); setUI();
+  say("Namaste. Tell me about the civic problem you want to report. For example: streetlight is out near Indiranagar 12th Main.", listen);
+}
+function renderDraft() {
+  $('#draft').innerHTML = ['category', 'location', 'duration', 'urgency'].map(k => `<b>${k}</b><span>${draft[k] ? esc(draft[k]) : '-'}</span>`).join('');
+}
+async function loadTickets() {
+  try {
+    const ts = await (await fetch('/api/tickets')).json();
+    $('#tickets').innerHTML = ts.length ? ts.map(t => `<article class="t ${esc(t.urgency)}"><b>${esc(t.id)}</b>
+      <span class="chip ok">${esc(t.status)}</span><span class="chip ${t.urgency === 'High' ? 'warn' : ''}">${esc(t.urgency)} urgency</span>
+      <div>${esc(t.category)} near ${esc(t.location)}</div>
+      <small class="mut">${esc(t.duration || '')} ${new Date(t.created_at).toLocaleString('en-IN')}</small></article>`).join('')
+      : '<p class="mut">No tickets yet. Tap the mic and report the first one.</p>';
+  } catch (e) {}
+}
+$('#mic').onclick = toggle;
+$('#typed').onsubmit = e => {
+  e.preventDefault();
+  const v = $('#typedText').value.trim(); if (!v) return;
+  $('#typedText').value = '';
+  if (!active) { active = true; draft = {}; stage = 'idle'; setUI(); }
+  handle(v);
+};
+$('#chips').innerHTML = chip(SR ? 'Speech recognition ready' : 'Speech recognition not supported. Text fallback on', SR ? 'ok' : 'warn')
+  + chip(synth ? 'Voice replies ready' : 'Voice replies not supported', synth ? 'ok' : 'warn');
+fetch('/api/status').then(r => r.json()).then(s => $('#chips').innerHTML += chip('Optional LLM parser: ' + s.llm, s.llm_set ? 'ok' : 'warn')).catch(() => {});
+if (!SR) showText();
+renderDraft(); loadTickets(); setInterval(loadTickets, 5000);
+</script>
+</body>
+</html>
